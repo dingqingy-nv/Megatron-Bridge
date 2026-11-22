@@ -618,7 +618,12 @@ def _build_distributed_model(cfg: ConfigContainer, pg_collection: ProcessGroupCo
         model_config.finalize()
     configure_gtp_remat(
         model_config,
-        reduce_scatter_with_fp32_accumulation=cfg.dist.gtp_remat_reduce_scatter_with_fp32_accumulation,
+        # MCore dev keeps this flag on the DDP config (--gtp-remat-reduce-scatter-with-fp32-accumulation);
+        # honour it there as well as on Bridge's DistributedInitConfig.
+        reduce_scatter_with_fp32_accumulation=(
+            cfg.dist.gtp_remat_reduce_scatter_with_fp32_accumulation
+            or bool(getattr(cfg.ddp, "gtp_remat_reduce_scatter_with_fp32_accumulation", False))
+        ),
         nccl_ub=cfg.dist.gtp_remat_nccl_ub,
         pg_collection=pg_collection,
     )
