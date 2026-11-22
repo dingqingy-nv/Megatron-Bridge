@@ -184,6 +184,12 @@ def _run_training(args, cli_overrides: list[str]) -> None:
         forward_step_func = qwen3_vl_forward_step
     elif args.domain == "diffusion":
         forward_step_func = WanForwardStep(mode=args.task)
+    elif getattr(recipe.dataset, "dsv4_dev_forward_step", False):
+        # DSv4 development-MCore THD inputs use contiguous context-parallel partitioning
+        # and prebuilt THD CP routes.
+        from megatron.bridge.models.deepseek.deepseek_v4_step import forward_step as dsv4_forward_step
+
+        forward_step_func = dsv4_forward_step
     else:
         forward_step_func = forward_step
 

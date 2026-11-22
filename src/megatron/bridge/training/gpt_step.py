@@ -341,6 +341,7 @@ def get_batch_from_iterator(
     is_first_pp_stage: bool,
     is_last_pp_stage: bool,
     include_full_batch_fields: bool = False,
+    host_copy_keys: tuple[str, ...] = (),
 ) -> dict[str, torch.Tensor]:
     """Get a batch of data from the iterator.
 
@@ -349,6 +350,9 @@ def get_batch_from_iterator(
         include_mtp_inputs: Whether this PP stage needs Multi-Token Prediction input tensors.
         skip_getting_attention_mask_from_dataset: If set, the dataset will pass a None attention mask.
         include_full_batch_fields: Whether to include all standard training tensors regardless of PP stage.
+        host_copy_keys: Device keys whose CPU source tensor is also returned as ``<key>_host``, so
+            host-side consumers need no device-to-host copy. Callers must keep these extra keys out
+            of token-dimension slicing.
 
     Returns:
         dict[str, torch.Tensor]: A dictionary containing the batch data.
@@ -386,6 +390,12 @@ def get_batch_from_iterator(
             _batch_required_keys[key] = val.cpu() if isinstance(val, torch.Tensor) else val
         else:
             _batch_required_keys[key] = None
+
+    # ``.cuda(non_blocking=True)`` leaves the (pinned) CPU source intact; keep it for host-side use.
+    for key in host_copy_keys:
+        val = batch.get(key)
+        if key in required_device_keys and isinstance(val, torch.Tensor) and val.device.type == "cpu":
+            _batch_required_keys[f"{key}_host"] = val
 
     return _batch_required_keys
 
@@ -520,6 +530,7 @@ def _resolve_packed_batch(
     config,
     tokens: torch.Tensor | None,
     labels: torch.Tensor | None,
+    skip_total_tokens: bool = False,
 ) -> _ResolvedPackedBatch:
     """Normalize packed-sequence metadata from any packing mode into PackedSeqParams.
 
@@ -568,7 +579,7 @@ def _resolve_packed_batch(
     # total_tokens drives seq_idx computation in PackedSeqParams.__post_init__,
     # which is only needed for Mamba/hybrid SSM layers. Skip it for pure
     # transformer models to avoid per-step CUDA overhead.
-    if getattr(config, "is_hybrid_model", False):
+    if getattr(config, "is_hybrid_model", False) and not skip_total_tokens:
         if tokens is not None:
             metadata["total_tokens"] = tokens.size(1)
         elif labels is not None:
@@ -586,6 +597,7 @@ def _forward_step_common(
     return_schedule_plan: bool = False,
     *,
     _get_batch_fn=None,
+    _finalize_packed_seq_params_fn=None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Forward training step.
 
@@ -624,7 +636,21 @@ def _forward_step_common(
         )
     timers("batch-generator").stop()
 
-    packed = _resolve_packed_batch(packed_seq_metadata, config=config, tokens=tokens, labels=labels)
+    host_metadata = {}
+    if packed_seq_metadata is not None and _finalize_packed_seq_params_fn is not None:
+        # Host-side copies of packed boundaries are consumed by the finalizer, never by PackedSeqParams.
+        host_metadata = {k: v for k, v in packed_seq_metadata.items() if k.endswith("_host")}
+        packed_seq_metadata = {k: v for k, v in packed_seq_metadata.items() if not k.endswith("_host")}
+    packed = _resolve_packed_batch(
+        packed_seq_metadata,
+        config=config,
+        tokens=tokens,
+        labels=labels,
+        # A finalizing step (DSv4 on development MCore) has no SSM layers needing seq_idx.
+        skip_total_tokens=_finalize_packed_seq_params_fn is not None,
+    )
+    if packed.packed_seq_params is not None and _finalize_packed_seq_params_fn is not None:
+        packed.packed_seq_params = _finalize_packed_seq_params_fn(packed.packed_seq_params, host_metadata)
 
     # Global-batch packing already fed the scheduler's exact per-step totals into the FLOPs
     # accumulators in train_step. For every other batch: packed CP partitions tokens but

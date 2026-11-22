@@ -27,12 +27,14 @@ Use --step-func dsv4_step with a packed dataset. MCore's native DSv4 packed-CP
 support validates the supported model topology.
 """
 
+import inspect
 import logging
 from typing import Iterable
 
 import torch
 from megatron.core import parallel_state
 from megatron.core.models.gpt import GPTModel
+from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.pipeline_parallel.utils import (
     is_pp_first_stage,
     is_pp_last_stage,
@@ -51,7 +53,27 @@ from megatron.bridge.training.gpt_step import (
     get_batch_from_iterator,
 )
 from megatron.bridge.training.state import GlobalState
+from megatron.bridge.utils.common_utils import warn_rank_0
 
+
+try:
+    from megatron.core.context_parallel_layout import finalize_packed_seq_params
+except ImportError:
+    # Older MCore releases do not expose precomputed THD CP layout routes.
+    finalize_packed_seq_params = None
+
+# Development MCore carries the CP layout on PackedSeqParams and prebuilds THD CP routes per
+# microbatch; main MCore takes the layout from the model config only.
+_DEV_MCORE_PACKED_CP = hasattr(PackedSeqParams, "cp_partition_mode")
+# Older MCore finalize_packed_seq_params cannot take a host copy of the route boundaries.
+_FINALIZE_ACCEPTS_CU_SEQLENS_HOST = finalize_packed_seq_params is not None and (
+    "cu_seqlens_host" in inspect.signature(finalize_packed_seq_params).parameters
+)
+# Device keys whose pinned CPU source get_batch_from_iterator keeps as "<key>_host" for packed
+# contiguous CP, so the THD CP route can be built from host boundaries without a device-to-host sync.
+_DSV4_HOST_COPY_KEYS = ("cu_seqlens_q_padded", "cu_seqlens_q")
+_DSV4_HOST_CU_SEQLENS_KEYS = ("cu_seqlens_q_padded_host", "cu_seqlens_q_host")
+_warned_host_cu_seqlens_unused = False
 
 logger = logging.getLogger(__name__)
 
@@ -66,6 +88,11 @@ _DSV4_CURRENT_PACKED_SEQ_PARAM_KEYS = (
     "max_seqlen_kv",
     "pad_between_seqs",
     "total_tokens",
+    # Development MCore only (see _DEV_MCORE_PACKED_CP): forwarded as the Oct-28 DSv4 step did.
+    "padding_mask",
+    "cp_partition_mode",
+    "cu_seqlens_q_padded_host",
+    "cu_seqlens_q_host",
 )
 _DSV4_LEGACY_PACKED_SEQ_PARAM_KEYS = (
     "cu_seqlens",
@@ -81,10 +108,14 @@ def _packed_metadata_for_forward(batch: dict) -> dict | None:
     """Extract global packed-sequence boundaries for native DSv4 attention.
 
     Unlike gpt_step, this does not forward ``padding_mask`` to the model, so
-    MoE router statistics still count alignment padding in DSv4 packed batches.
+    MoE router statistics still count alignment padding in DSv4 packed batches. With development
+    MCore, ``padding_mask``, ``cp_partition_mode`` and host boundary copies are forwarded as well.
     """
     if batch.get("cu_seqlens_q") is not None:
-        return {k: batch[k] for k in _DSV4_CURRENT_PACKED_SEQ_PARAM_KEYS if batch.get(k) is not None}
+        keys = _DSV4_CURRENT_PACKED_SEQ_PARAM_KEYS
+        if not _DEV_MCORE_PACKED_CP:
+            keys = tuple(k for k in keys if k != "padding_mask")
+        return {k: batch[k] for k in keys if batch.get(k) is not None}
     if batch.get("cu_seqlens") is not None:
         return {k: batch[k] for k in _DSV4_LEGACY_PACKED_SEQ_PARAM_KEYS if batch.get(k) is not None}
     return None
@@ -109,6 +140,9 @@ _SEQLEN_KEYS = frozenset(
         "total_tokens",
         "pad_between_seqs",
         "cp_partition_mode",
+        # Host copies of global boundaries; never sliced or used as the data tensor.
+        "cu_seqlens_q_padded_host",
+        "cu_seqlens_q_host",
     }
 )
 
@@ -166,6 +200,37 @@ def _partition_packed_batch_contiguous(
     return batch
 
 
+def _warn_host_cu_seqlens_unused() -> None:
+    """Warn once (rank 0) that this MCore rebuilds THD CP routes from device cu_seqlens."""
+    global _warned_host_cu_seqlens_unused
+    if _warned_host_cu_seqlens_unused:
+        return
+    _warned_host_cu_seqlens_unused = True
+    warn_rank_0(
+        "Host cu_seqlens copies are present but this MCore's finalize_packed_seq_params has no "
+        "cu_seqlens_host argument; THD CP routes are built by MCore from the packed metadata."
+    )
+
+
+def _finalize_dsv4_packed_seq_params(params: PackedSeqParams, host_metadata: dict) -> PackedSeqParams:
+    """Prebuild THD CP routes before the attention forward or graph capture (development MCore).
+
+    The forward step skips ``total_tokens``: DSv4 has no SSM layers that need seq_idx.
+    """
+    if finalize_packed_seq_params is None:
+        return params
+    # Same source as MCore's route boundaries: padded when present, else unpadded.
+    if getattr(params, "cu_seqlens_q_padded", None) is not None:
+        cu_seqlens_host = host_metadata.get("cu_seqlens_q_padded_host")
+    else:
+        cu_seqlens_host = host_metadata.get("cu_seqlens_q_host")
+    if cu_seqlens_host is not None and _FINALIZE_ACCEPTS_CU_SEQLENS_HOST:
+        return finalize_packed_seq_params(params, cu_seqlens_host=cu_seqlens_host.squeeze())
+    if cu_seqlens_host is not None:
+        _warn_host_cu_seqlens_unused()
+    return finalize_packed_seq_params(params)
+
+
 def get_batch(  # pragma: no cover
     data_iterator: Iterable, cfg: ConfigContainer, use_mtp: bool = False, *, pg_collection, vp_stage: int | None = None
 ):
@@ -206,6 +271,7 @@ def get_batch(  # pragma: no cover
         is_first_pp_stage=is_first,
         is_last_pp_stage=is_last,
         include_full_batch_fields=include_full_batch_fields,
+        host_copy_keys=_DSV4_HOST_COPY_KEYS if (cp_size > 1 and _DEV_MCORE_PACKED_CP) else (),
     )
 
     has_packed = _has_packed_sequence_metadata(batch)
@@ -213,6 +279,9 @@ def get_batch(  # pragma: no cover
         if not has_packed:
             raise ValueError("DSv4 context parallelism requires packed THD metadata; use a packed dataset.")
         batch = _partition_packed_batch_contiguous(batch, cp_size, pg_collection.cp.rank())
+        if _DEV_MCORE_PACKED_CP:
+            # Development MCore reads the CP layout from PackedSeqParams.
+            batch["cp_partition_mode"] = "contiguous"
     elif not has_packed:
         batch = get_batch_on_this_cp_rank(batch, dynamic_cp=False, cp_group=pg_collection.cp)
 
@@ -231,7 +300,12 @@ def forward_step(  # pragma: no cover
 ):
     """Forward training step for DSv4 with contiguous CP partition support."""
     output, loss_mask = _forward_step_common(
-        state, data_iterator, model, return_schedule_plan, _get_batch_fn=get_batch
+        state,
+        data_iterator,
+        model,
+        return_schedule_plan,
+        _get_batch_fn=get_batch,
+        _finalize_packed_seq_params_fn=_finalize_dsv4_packed_seq_params if _DEV_MCORE_PACKED_CP else None,
     )
     return output, _create_loss_function(
         loss_mask,

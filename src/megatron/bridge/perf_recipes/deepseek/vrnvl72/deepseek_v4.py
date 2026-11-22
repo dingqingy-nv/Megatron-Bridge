@@ -14,6 +14,9 @@
 """VRNVL72 performance recipes for DeepSeek V4."""
 
 from megatron.bridge.perf_recipes._common import _enable_ncclep
+from megatron.bridge.perf_recipes.deepseek.gb300._deepseek_v4_compat import (
+    deepseek_v4_pro_dev_pretrain_64gpu_fp8mx_proxy_base,
+)
 from megatron.bridge.perf_recipes.deepseek.gb300.deepseek_v4 import (
     deepseek_v4_flash_pretrain_128gpu_gb300_fp8mx_config,
 )
@@ -49,5 +52,22 @@ def deepseek_v4_flash_pretrain_128gpu_vrnvl72_fp8mx_config() -> ConfigContainer:
         "NVTE_NORM_FWD_USE_CUDNN": 1,
         # Allow cuDNN attention kernels without deterministic dprob support on Rubin.
         "NVTE_ALLOW_NONDETERMINISTIC_ALGO": 1,
+    }
+    return cfg
+
+
+def deepseek_v4_pro_pretrain_64gpu_vrnvl72_fp8mx_proxy_config() -> ConfigContainer:
+    """DeepSeek V4 Pro proxy: 16 main blocks + MTP on 64 Rubin GPUs (development MCore).
+
+    Requires development MCore (``dev`` branch) with the DSv4 hybrid stack and a
+    compatible kernel container. Retains the GB300 proxy's model and training
+    settings, using the communication SM allocation from the Rubin benchmark.
+    Launch with ``--gpu vrnvl72`` (or the ``vr200`` alias) ``--num_gpus 64 --config_variant proxy``.
+    """
+    cfg = deepseek_v4_pro_dev_pretrain_64gpu_fp8mx_proxy_base()
+    cfg.model.moe_megakernel_backend_config = {
+        **cfg.model.moe_megakernel_backend_config,
+        "fwd_num_comm_sms": 40,
+        "bwd_num_comm_sms": 40,
     }
     return cfg
