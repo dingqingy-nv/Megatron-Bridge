@@ -1491,9 +1491,19 @@ class ConfigContainer(Container):
                 "enable_global_batch_packing is mutually exclusive with offline, in-batch, and Energon packing: "
                 "the scheduler packs unpacked samples itself."
             )
-        if not enable_global_batch_packing and (
-            getattr(self.model, "sequence_packing_scheduler", None) is not None
-            or getattr(self.model, "dynamic_context_parallel", False)
+        # A dataset that yields finished THD packs may keep the model's scheduler for Megatron-Core's
+        # THD CUDA-graph inputs (development MCore); Bridge then never wraps the iterator with it.
+        dataset_owns_packed_batches = bool(getattr(self.dataset, "owns_model_sequence_packing_scheduler", False))
+        from megatron.bridge.training.global_batch_packing import set_dataset_owns_packed_batches
+
+        set_dataset_owns_packed_batches(dataset_owns_packed_batches and not enable_global_batch_packing)
+        if (
+            not enable_global_batch_packing
+            and not dataset_owns_packed_batches
+            and (
+                getattr(self.model, "sequence_packing_scheduler", None) is not None
+                or getattr(self.model, "dynamic_context_parallel", False)
+            )
         ):
             raise ValueError(
                 "model.sequence_packing_scheduler / model.dynamic_context_parallel are driven by the dataset: set "

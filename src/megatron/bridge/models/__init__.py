@@ -110,13 +110,17 @@ from megatron.bridge.models.glm import (
     GLM45Bridge,
     GLM47FlashBridge,
 )
-from megatron.bridge.models.glm5next import (
-    GLM53FlashBridge,
-    GLM53FlashModel,
-    GLM53FlashModelBuilder,
-    GLM53FlashModelConfig,
-    GLM53FlashModelProvider,
-)
+try:
+    from megatron.bridge.models.glm5next import (
+        GLM53FlashBridge,
+        GLM53FlashModel,
+        GLM53FlashModelBuilder,
+        GLM53FlashModelConfig,
+        GLM53FlashModelProvider,
+    )
+except ImportError:
+    # Needs a newer transformers than some benchmark images ship; the models are optional there.
+    GLM53FlashBridge = GLM53FlashModel = GLM53FlashModelBuilder = GLM53FlashModelConfig = GLM53FlashModelProvider = None
 from megatron.bridge.models.glm_moe_dsa import (
     GLM5Bridge,
 )
@@ -188,12 +192,16 @@ from megatron.bridge.models.muse_glimmer import (
     MuseGlimmerModelBuilder,
     MuseGlimmerModelConfig,
 )
-from megatron.bridge.models.muse_spark_open import (
-    MuseSparkBridge,
-    MuseSparkModel,
-    MuseSparkModelBuilder,
-    MuseSparkModelConfig,
-)
+try:
+    from megatron.bridge.models.muse_spark_open import (
+        MuseSparkBridge,
+        MuseSparkModel,
+        MuseSparkModelBuilder,
+        MuseSparkModelConfig,
+    )
+except ImportError:
+    # Needs a newer transformers than some benchmark images ship; the models are optional there.
+    MuseSparkBridge = MuseSparkModel = MuseSparkModelBuilder = MuseSparkModelConfig = None
 from megatron.bridge.models.nemotron_omni import (
     Nemotron35SuperVLBridge,
     NemotronOmniBridge,

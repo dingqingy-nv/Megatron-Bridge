@@ -177,6 +177,9 @@ class FixedTHDMockDatasetConfig(DatasetProvider):
 
     # The performance launcher selects the DSv4 forward step (contiguous CP + prebuilt THD routes).
     dsv4_dev_forward_step: ClassVar[bool] = True
+    # Development MCore keys THD CUDA-graph capture on model.sequence_packing_scheduler; these packs are
+    # final, so Bridge must not wrap the iterator with the scheduler (see set_dataset_owns_packed_batches).
+    owns_model_sequence_packing_scheduler: ClassVar[bool] = True
 
     seq_length: int
     vocab_size: int
@@ -309,9 +312,9 @@ def deepseek_v4_pro_dev_pretrain_256gpu_fp8mx_base() -> ConfigContainer:
     cfg.model.sequence_parallel = False
     cfg.model.cp_partition_mode = "contiguous"
     cfg.model.calculate_per_token_loss = True
-    # The Oct-28 Bridge set sequence_packing_scheduler="dp_balanced" here, but never wrapped the data
-    # iterator with it, so it had no effect. Current Bridge drives the scheduler from the dataset
-    # (global-batch packing) and rejects it on the model; FixedTHD packs one sample per microbatch.
+    # Bridge never wraps the iterator with this scheduler (FixedTHD yields final packs, one sample per
+    # microbatch); development MCore uses it for THD CUDA-graph inputs and the fixed-shape PP P2P.
+    cfg.model.sequence_packing_scheduler = "dp_balanced"
     cfg.model.max_seqlen_per_dp_cp_rank = 4096
     cfg.model.pad_packed_seq_alignment = "max"
     cfg.model.pipeline_p2p_fixed_shape = True

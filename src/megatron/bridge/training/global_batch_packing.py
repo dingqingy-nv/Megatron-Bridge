@@ -64,12 +64,29 @@ _DEV_PIN_HINT = (
 )
 
 
+_dataset_owns_packed_batches = False
+
+
+def set_dataset_owns_packed_batches(enabled: bool) -> None:
+    """Record that the dataset already yields final THD packs (``ConfigContainer.validate`` sets it).
+
+    Some development-MCore benchmarks (DSv4 fixed THD packs) set ``model.sequence_packing_scheduler``
+    only so that Megatron-Core captures THD CUDA graphs and sizes THD buffers; the dataset yields one
+    finished pack per microbatch. Bridge must then not wrap the iterator with the scheduler.
+    """
+    global _dataset_owns_packed_batches
+    _dataset_owns_packed_batches = bool(enabled)
+
+
 def global_batch_packing_enabled(model_config: Any) -> bool:
     """Return whether a Megatron-Core online packing scheduler is configured on the model.
 
     Checks for a scheduler name rather than any non-``None`` value so that stand-in configs
-    (mocks, partial namespaces) do not route a step through the packing scheduler.
+    (mocks, partial namespaces) do not route a step through the packing scheduler. Returns False
+    when the dataset owns the packed batches (see :func:`set_dataset_owns_packed_batches`).
     """
+    if _dataset_owns_packed_batches:
+        return False
     return isinstance(getattr(model_config, "sequence_packing_scheduler", None), str)
 
 
