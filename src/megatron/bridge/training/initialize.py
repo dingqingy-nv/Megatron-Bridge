@@ -835,6 +835,10 @@ def _initialize_distributed(
             for parameter, attribute in (
                 ("gtp_remat_size", "gtp_weight_remat_size"),
                 ("expert_gtp_remat_size", "expert_gtp_weight_remat_size"),
+                # GTP sequence shards (#7748): context_parallel_size is then the runtime CP
+                # (configured CP x sequence shards), as ModelParallelConfig documents. Without this
+                # argument MCore builds plain CP groups and every rank keeps whole sequences.
+                ("gtp_remat_num_sequence_shards", "gtp_remat_num_sequence_shards"),
             ):
                 if parameter in _init_mp_params:
                     _optional_kwargs[parameter] = getattr(model_config, attribute, 1)
