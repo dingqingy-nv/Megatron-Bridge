@@ -66,13 +66,15 @@ except ImportError:
 # microbatch; main MCore takes the layout from the model config only.
 _DEV_MCORE_PACKED_CP = hasattr(PackedSeqParams, "cp_partition_mode")
 # Older MCore finalize_packed_seq_params cannot take a host copy of the route boundaries.
-_FINALIZE_ACCEPTS_CU_SEQLENS_HOST = finalize_packed_seq_params is not None and (
-    "cu_seqlens_host" in inspect.signature(finalize_packed_seq_params).parameters
+_FINALIZE_PARAMS = (
+    inspect.signature(finalize_packed_seq_params).parameters if finalize_packed_seq_params is not None else {}
 )
+_FINALIZE_ACCEPTS_CU_SEQLENS_HOST = "cu_seqlens_host" in _FINALIZE_PARAMS
+_FINALIZE_ACCEPTS_CU_SEQLENS_KV_HOST = "cu_seqlens_kv_host" in _FINALIZE_PARAMS
 # Device keys whose pinned CPU source get_batch_from_iterator keeps as "<key>_host" for packed
 # contiguous CP, so the THD CP route can be built from host boundaries without a device-to-host sync.
-_DSV4_HOST_COPY_KEYS = ("cu_seqlens_q_padded", "cu_seqlens_q")
-_DSV4_HOST_CU_SEQLENS_KEYS = ("cu_seqlens_q_padded_host", "cu_seqlens_q_host")
+_DSV4_HOST_COPY_KEYS = ("cu_seqlens_q_padded", "cu_seqlens_q", "cu_seqlens_kv_padded", "cu_seqlens_kv")
+_DSV4_HOST_CU_SEQLENS_KEYS = tuple(f"{key}_host" for key in _DSV4_HOST_COPY_KEYS)
 _warned_host_cu_seqlens_unused = False
 
 logger = logging.getLogger(__name__)
@@ -93,6 +95,8 @@ _DSV4_CURRENT_PACKED_SEQ_PARAM_KEYS = (
     "cp_partition_mode",
     "cu_seqlens_q_padded_host",
     "cu_seqlens_q_host",
+    "cu_seqlens_kv_padded_host",
+    "cu_seqlens_kv_host",
 )
 _DSV4_LEGACY_PACKED_SEQ_PARAM_KEYS = (
     "cu_seqlens",
@@ -143,6 +147,8 @@ _SEQLEN_KEYS = frozenset(
         # Host copies of global boundaries; never sliced or used as the data tensor.
         "cu_seqlens_q_padded_host",
         "cu_seqlens_q_host",
+        "cu_seqlens_kv_padded_host",
+        "cu_seqlens_kv_host",
     }
 )
 
@@ -224,8 +230,15 @@ def _finalize_dsv4_packed_seq_params(params: PackedSeqParams, host_metadata: dic
         cu_seqlens_host = host_metadata.get("cu_seqlens_q_padded_host")
     else:
         cu_seqlens_host = host_metadata.get("cu_seqlens_q_host")
+    if getattr(params, "cu_seqlens_kv_padded", None) is not None:
+        cu_seqlens_kv_host = host_metadata.get("cu_seqlens_kv_padded_host")
+    else:
+        cu_seqlens_kv_host = host_metadata.get("cu_seqlens_kv_host")
     if cu_seqlens_host is not None and _FINALIZE_ACCEPTS_CU_SEQLENS_HOST:
-        return finalize_packed_seq_params(params, cu_seqlens_host=cu_seqlens_host.squeeze())
+        kwargs = {"cu_seqlens_host": cu_seqlens_host.squeeze()}
+        if cu_seqlens_kv_host is not None and _FINALIZE_ACCEPTS_CU_SEQLENS_KV_HOST:
+            kwargs["cu_seqlens_kv_host"] = cu_seqlens_kv_host.squeeze()
+        return finalize_packed_seq_params(params, **kwargs)
     if cu_seqlens_host is not None:
         _warn_host_cu_seqlens_unused()
     return finalize_packed_seq_params(params)
