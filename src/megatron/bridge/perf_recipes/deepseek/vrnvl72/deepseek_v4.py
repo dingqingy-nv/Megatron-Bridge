@@ -14,8 +14,11 @@
 """VRNVL72 performance recipes for DeepSeek V4."""
 
 from megatron.bridge.perf_recipes._common import _enable_ncclep
+from megatron.bridge.models.deepseek.deepseek_v4_bridge import set_deepseek_v4_pipeline_model_parallel_layout
 from megatron.bridge.perf_recipes.deepseek.gb300._deepseek_v4_compat import (
+    configure_dsv4_dev_model,
     deepseek_v4_pro_dev_pretrain_64gpu_fp8mx_proxy_base,
+    deepseek_v4_pro_dev_pretrain_256gpu_fp8mx_base,
 )
 from megatron.bridge.perf_recipes.deepseek.gb300.deepseek_v4 import (
     deepseek_v4_flash_pretrain_128gpu_gb300_fp8mx_config,
@@ -65,6 +68,29 @@ def deepseek_v4_pro_pretrain_64gpu_vrnvl72_fp8mx_proxy_config() -> ConfigContain
     Launch with ``--gpu vrnvl72`` (or the ``vr200`` alias) ``--num_gpus 64 --config_variant proxy``.
     """
     cfg = deepseek_v4_pro_dev_pretrain_64gpu_fp8mx_proxy_base()
+    cfg.model.moe_megakernel_backend_config = {
+        **cfg.model.moe_megakernel_backend_config,
+        "fwd_num_comm_sms": 40,
+        "bwd_num_comm_sms": 40,
+    }
+    return cfg
+
+
+def deepseek_v4_pro_pretrain_64gpu_vrnvl72_fp8mx_proxy61_config() -> ConfigContainer:
+    """DeepSeek V4 Pro full-depth proxy: all 61 main blocks + MTP at PP1 on 64 Rubin GPUs.
+
+    Same as the ``proxy`` variant except the depth, so per-GPU memory matches a PP1
+    full-model run with the same expert shard per GPU (set experts/EP with overrides).
+    Launch with ``--gpu vr200 --num_gpus 64 --config_variant proxy61``.
+    """
+    cfg = deepseek_v4_pro_dev_pretrain_256gpu_fp8mx_base()
+    cfg.model.hybrid_layer_pattern = cfg.model.hybrid_layer_pattern.replace("|", "")
+    cfg.model.pipeline_model_parallel_size = 1
+    cfg.model.virtual_pipeline_model_parallel_size = None
+    set_deepseek_v4_pipeline_model_parallel_layout(cfg.model)
+    configure_dsv4_dev_model(cfg.model)
+    cfg.comm_overlap.overlap_p2p_comm = False
+    cfg.comm_overlap.align_param_gather = False
     cfg.model.moe_megakernel_backend_config = {
         **cfg.model.moe_megakernel_backend_config,
         "fwd_num_comm_sms": 40,
