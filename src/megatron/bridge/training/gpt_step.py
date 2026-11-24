@@ -161,17 +161,19 @@ def _patch_mcore_schedule_plan_padding_mask() -> None:
 
 
 def _mcore_router_graph_takes_padding_mask() -> bool:
-    """Whether MCore's TE layer graphs take the padding mask as a graph input for a captured router.
+    """Whether MCore's captured MoE router prefix takes the padding mask as a graph input.
 
-    MCore that reserves a ``padding_mask`` static input when it captures the router (and
-    reconciles the replay mask with it) exposes ``_te_cuda_graph_padding_mask`` on its TE
-    TransformerLayer graph mixin; older MCore baked whatever mask capture saw into the graph.
+    Probes ``HyperConnectionHybridLayer.te_cuda_graph_router_takes_padding_mask``, a marker
+    that only MCore whose HybridStack mHC MoE wrappers record the eager mask and pass the
+    replay mask to the router graph defines. ``TECudaGraphTransformerLayerMixin`` already had
+    ``_te_cuda_graph_padding_mask`` before that, so probing it would accept MCore whose hybrid
+    router graph ignores the mask.
     """
     try:
-        from megatron.core.transformer.transformer_layer_mixins import TECudaGraphTransformerLayerMixin
+        from megatron.core.models.hybrid.layers.hybrid_hyper_connection import HyperConnectionHybridLayer
     except ImportError:
         return False
-    return hasattr(TECudaGraphTransformerLayerMixin, "_te_cuda_graph_padding_mask")
+    return getattr(HyperConnectionHybridLayer, "te_cuda_graph_router_takes_padding_mask", False) is True
 
 
 def _validate_packed_moe_cuda_graph(config) -> None:

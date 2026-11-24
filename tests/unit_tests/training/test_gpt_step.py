@@ -28,6 +28,7 @@ from megatron.bridge.training.gpt_step import (
     _create_loss_function_modelopt,
     _cu_seqlens_for_cp_partition,
     _forward_step_common,
+    _mcore_router_graph_takes_padding_mask,
     _partition_packed_batch_for_cp,
     _patch_mcore_schedule_plan_padding_mask,
     _prepare_packed_padding_mask,
@@ -1145,6 +1146,28 @@ class TestGetBatch:
                     _validate_packed_moe_cuda_graph(config)
             else:
                 _validate_packed_moe_cuda_graph(config)
+
+    def test_router_graph_padding_mask_probe_requires_hybrid_marker(self, monkeypatch):
+        """Only the hybrid router-graph marker counts, not the older GPT mixin mask helper."""
+        import sys
+
+        from megatron.core.transformer.transformer_layer_mixins import TECudaGraphTransformerLayerMixin
+
+        hybrid = pytest.importorskip("megatron.core.models.hybrid.layers.hybrid_hyper_connection")
+        marker = "te_cuda_graph_router_takes_padding_mask"
+        # MCore before the router-graph change already had this helper on the GPT layer mixin,
+        # while its HybridStack MoE wrappers did not pass the mask to a captured router.
+        monkeypatch.setattr(
+            TECudaGraphTransformerLayerMixin, "_te_cuda_graph_padding_mask", lambda *args: None, raising=False
+        )
+        monkeypatch.delattr(hybrid.HyperConnectionHybridLayer, marker, raising=False)
+        assert not _mcore_router_graph_takes_padding_mask()
+
+        monkeypatch.setattr(hybrid.HyperConnectionHybridLayer, marker, True, raising=False)
+        assert _mcore_router_graph_takes_padding_mask()
+
+        monkeypatch.setitem(sys.modules, hybrid.__name__, None)
+        assert not _mcore_router_graph_takes_padding_mask()
 
     def test_packed_padding_mask_allows_dense_router_scoped_te_cuda_graph(self):
         """Dense models do not consume the router padding mask."""
