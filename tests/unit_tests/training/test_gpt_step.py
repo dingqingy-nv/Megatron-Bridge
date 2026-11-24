@@ -1107,19 +1107,24 @@ class TestGetBatch:
             forward_funcs[0](node, hidden_states)
         assert "route" not in layer.mlp.__dict__
 
+    @pytest.mark.parametrize("router_graph_takes_mask", [False, True])
     @pytest.mark.parametrize(
-        ("graph_modules", "raises"),
+        ("graph_modules", "raises_without_mask_input", "raises_with_mask_input"),
         [
-            ([], True),
-            (["attn"], False),
-            (["moe_router"], True),
-            (["moe_preprocess"], True),
-            (["attn", "moe_router"], True),
-            (["moe"], True),
+            ([], True, True),
+            (["attn"], False, False),
+            (["moe_router"], True, False),
+            (["moe_preprocess"], True, True),
+            (["attn", "moe_router"], True, False),
+            (["moe_router", "moe_preprocess"], True, True),
+            (["moe"], True, True),
         ],
     )
-    def test_packed_padding_mask_rejects_router_scoped_te_cuda_graphs(self, graph_modules, raises):
-        """Router graph replay cannot consume a microbatch-specific padding mask."""
+    def test_packed_padding_mask_rejects_router_scoped_te_cuda_graphs(
+        self, graph_modules, raises_without_mask_input, raises_with_mask_input, router_graph_takes_mask
+    ):
+        """A router graph needs a padding-mask graph input; dispatch-scoped graphs stay rejected."""
+        raises = raises_with_mask_input if router_graph_takes_mask else raises_without_mask_input
         config = type(
             "Config",
             (),
@@ -1131,11 +1136,15 @@ class TestGetBatch:
             },
         )()
 
-        if raises:
-            with pytest.raises(ValueError, match="do not support router-scoped Transformer Engine CUDA graphs"):
+        with patch(
+            "megatron.bridge.training.gpt_step._mcore_router_graph_takes_padding_mask",
+            return_value=router_graph_takes_mask,
+        ):
+            if raises:
+                with pytest.raises(ValueError, match="do not support router-scoped Transformer Engine CUDA graphs"):
+                    _validate_packed_moe_cuda_graph(config)
+            else:
                 _validate_packed_moe_cuda_graph(config)
-        else:
-            _validate_packed_moe_cuda_graph(config)
 
     def test_packed_padding_mask_allows_dense_router_scoped_te_cuda_graph(self):
         """Dense models do not consume the router padding mask."""

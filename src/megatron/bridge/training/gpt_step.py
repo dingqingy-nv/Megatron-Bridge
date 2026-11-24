@@ -160,6 +160,20 @@ def _patch_mcore_schedule_plan_padding_mask() -> None:
     fine_grained_callables.build_transformer_layer_callables = build_transformer_layer_callables
 
 
+def _mcore_router_graph_takes_padding_mask() -> bool:
+    """Whether MCore's TE layer graphs take the padding mask as a graph input for a captured router.
+
+    MCore that reserves a ``padding_mask`` static input when it captures the router (and
+    reconciles the replay mask with it) exposes ``_te_cuda_graph_padding_mask`` on its TE
+    TransformerLayer graph mixin; older MCore baked whatever mask capture saw into the graph.
+    """
+    try:
+        from megatron.core.transformer.transformer_layer_mixins import TECudaGraphTransformerLayerMixin
+    except ImportError:
+        return False
+    return hasattr(TECudaGraphTransformerLayerMixin, "_te_cuda_graph_padding_mask")
+
+
 def _validate_packed_moe_cuda_graph(config) -> None:
     """Reject router-scoped TE graphs that cannot consume token padding masks."""
     if (
@@ -169,11 +183,18 @@ def _validate_packed_moe_cuda_graph(config) -> None:
         return
 
     graph_modules = set(cuda_graph_module_names(config))
-    captures_router = not graph_modules or bool(graph_modules & {"moe", "moe_router", "moe_preprocess"})
-    if captures_router:
+    # Whole-layer and whole-MoE capture also take dispatch into the graph, and moe_preprocess
+    # the dispatcher's preprocessing; only the router graph has a padding-mask input.
+    unsupported = {"moe", "moe_preprocess"}
+    if not _mcore_router_graph_takes_padding_mask():
+        unsupported.add("moe_router")
+    if not graph_modules or graph_modules & unsupported:
         raise ValueError(
-            "MoE padding masks do not support router-scoped Transformer Engine CUDA graphs in the pinned "
-            "MCore. Use an attention-only CUDA graph scope or disable scoped CUDA graphs."
+            "MoE padding masks do not support router-scoped Transformer Engine CUDA graphs "
+            f"({sorted(unsupported)} or whole-layer capture) in the pinned MCore. Use an "
+            "attention-only CUDA graph scope"
+            + ("" if "moe_router" in unsupported else ", optionally with moe_router,")
+            + " or disable scoped CUDA graphs."
         )
 
 
