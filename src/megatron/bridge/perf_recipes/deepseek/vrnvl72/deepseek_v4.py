@@ -97,3 +97,20 @@ def deepseek_v4_pro_pretrain_64gpu_vrnvl72_fp8mx_proxy61_config() -> ConfigConta
         "bwd_num_comm_sms": 40,
     }
     return cfg
+
+
+def deepseek_v4_pro_pretrain_256gpu_vrnvl72_fp8mx_config() -> ConfigContainer:
+    """DeepSeek V4 Pro full model on 256 Rubin GPUs: the PP4/VP4 base recipe (CP16, EP64).
+
+    Same model, parallel layout, recompute and CUDA-graph settings as the shared 256-GPU
+    base, with the Rubin communication-SM allocation used by the ``proxy`` variant, so
+    a full-model run and the 64-GPU ``proxy`` run form a matched pair for the PP cost.
+    Launch with ``--gpu vr200 --num_gpus 256`` (no config variant).
+    """
+    cfg = deepseek_v4_pro_dev_pretrain_256gpu_fp8mx_base()
+    cfg.model.moe_megakernel_backend_config = {
+        **cfg.model.moe_megakernel_backend_config,
+        "fwd_num_comm_sms": 40,
+        "bwd_num_comm_sms": 40,
+    }
+    return cfg
