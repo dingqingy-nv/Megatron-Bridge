@@ -21,6 +21,7 @@ fixed-length mock runs. It does not implement MCore's general variable-length
 ``dp_balanced`` data scheduler or reproduce its random token stream.
 """
 
+import os
 from dataclasses import dataclass, field, fields
 from typing import ClassVar
 
@@ -231,6 +232,21 @@ class FixedTHDMockDatasetConfig(DatasetProvider):
         return build(context.train_samples, 0), build(context.valid_samples, 1), build(context.test_samples, 2)
 
 
+def _set_dsv4_pp_layout(model_cfg: DeepSeekV4HybridModelProvider, *, default_counts: list[int]) -> None:
+    """Set the PP/VPP layout, with a benchmark override from the environment.
+
+    ``DSV4_PP_VP`` replaces the virtual pipeline size (1 = non-interleaved) and ``DSV4_PP_LAYOUT``
+    gives the logical layers per virtual stage as comma-separated counts in VPP-major, PP-minor
+    order. Both unset keep ``default_counts`` and the recipe's VPP size.
+    """
+    vp = os.environ.get("DSV4_PP_VP")
+    if vp:
+        model_cfg.virtual_pipeline_model_parallel_size = None if int(vp) == 1 else int(vp)
+    layout = os.environ.get("DSV4_PP_LAYOUT")
+    counts = [int(count) for count in layout.split(",")] if layout else default_counts
+    set_deepseek_v4_pipeline_model_parallel_layout(model_cfg, logical_layers_per_stage=counts)
+
+
 def deepseek_v4_pro_dev_pretrain_256gpu_fp8mx_base() -> ConfigContainer:
     """Match the 61-block + MTP, 256-GPU development-MCore Pro benchmark (GB300 settings).
 
@@ -334,7 +350,7 @@ def deepseek_v4_pro_dev_pretrain_256gpu_fp8mx_base() -> ConfigContainer:
         "schedule_capacity_multiplier": 0.0625,
         "all_gather_top_experts_chunk_bytes": 2048,
     }
-    set_deepseek_v4_pipeline_model_parallel_layout(cfg.model, logical_layers_per_stage=[3] + [4] * 14 + [2])
+    _set_dsv4_pp_layout(cfg.model, default_counts=[3] + [4] * 14 + [2])
     cfg.model.recompute_granularity = "selective"
     cfg.model.recompute_modules = ["mla_up_proj", "mhc"]
     cfg.model.mhc_recompute_layer_num = 2
