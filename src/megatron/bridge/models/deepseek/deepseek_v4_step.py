@@ -23,6 +23,9 @@ At CP>1, this step requires packed THD metadata and both native model fields
 attention_cp_layout=linear_cp_layout='contiguous'. Non-packed batches and
 zigzag layouts are rejected; there is no fallback to the standard zigzag CP
 partitioner. A legacy dev-only cp_partition_mode setting is not sufficient.
+With development MCore and DSV4_ZZ=1 the model config carries
+cp_partition_mode='headtail' (attention_cp_layout stays 'contiguous'): each CP
+rank then takes chunks r and 2*cp_size-1-r of the pack instead of one slice.
 Use --step-func dsv4_step with a packed dataset. MCore's native DSv4 packed-CP
 support validates the supported model topology.
 """
@@ -206,6 +209,58 @@ def _partition_packed_batch_contiguous(
     return batch
 
 
+def _partition_packed_batch_headtail(
+    batch: dict[str, torch.Tensor], cp_size: int, cp_rank: int
+) -> dict[str, torch.Tensor]:
+    """DSV4_ZZ head/tail CP slicing: rank r takes chunks r and 2*cp_size-1-r of the pack.
+
+    Development MCore switches a DSv4 contiguous-CP config to ``cp_partition_mode='headtail'``
+    when ``DSV4_ZZ=1``. The packed buffer is cut into ``2 * cp_size`` equal chunks whatever the
+    document boundaries (per-pack head/tail; equal to TE per-document zigzag on single-document
+    packs). The same token fields as the contiguous mode are sliced and sequence-length metadata
+    stays global.
+    """
+    if not 0 <= cp_rank < cp_size:
+        raise ValueError("CP rank must be within its explicit process group.")
+    unexpected = [k for k, v in batch.items() if v is not None and k not in _SEQLEN_KEYS and k not in _TOKEN_KEYS]
+    if unexpected:
+        raise ValueError(f"Unsupported populated packed batch fields: {unexpected}.")
+    _data_val = next((batch[k] for k in _TOKEN_KEYS if batch.get(k) is not None), None)
+    if _data_val is None:
+        return batch  # middle PP stage with no data tensors — nothing to slice
+    if not isinstance(_data_val, torch.Tensor) or _data_val.ndim != 2 or _data_val.size(0) != 1:
+        raise ValueError("DSv4 packed CP requires micro-batch size 1 and [1, tokens] data tensors.")
+    total_tokens = _data_val.size(1)
+    if total_tokens % (2 * cp_size) != 0:
+        raise RuntimeError(
+            f"Head/tail CP partitioning requires packed sequence length ({total_tokens}) "
+            f"to be divisible by 2 * cp_size ({2 * cp_size})."
+        )
+    chunk = total_tokens // (2 * cp_size)
+    tail = 2 * cp_size - 1 - cp_rank
+    for key in _TOKEN_KEYS:
+        val = batch.get(key)
+        if val is None:
+            continue
+        if not isinstance(val, torch.Tensor) or val.ndim != 2 or val.shape != _data_val.shape:
+            raise ValueError(f"Packed data field {key!r} must match the global [1, tokens] shape.")
+        batch[key] = torch.cat(
+            (val[:, cp_rank * chunk : (cp_rank + 1) * chunk], val[:, tail * chunk : (tail + 1) * chunk]), dim=1
+        ).contiguous()
+    try:
+        from megatron.core.transformer.experimental_attention_variant.csa_utils.headtail_layout import (
+            zz_log_once,
+        )
+    except ImportError:
+        zz_log_once = None
+    if zz_log_once is not None:
+        zz_log_once(
+            "bridge_slice",
+            f"Bridge DSv4 step: head/tail CP slicing (cp_size={cp_size}, cp_rank={cp_rank}, total={total_tokens})",
+        )
+    return batch
+
+
 def _warn_host_cu_seqlens_unused() -> None:
     """Warn once (rank 0) that this MCore rebuilds THD CP routes from device cu_seqlens."""
     global _warned_host_cu_seqlens_unused
@@ -291,10 +346,18 @@ def get_batch(  # pragma: no cover
     if cp_size > 1:
         if not has_packed:
             raise ValueError("DSv4 context parallelism requires packed THD metadata; use a packed dataset.")
-        batch = _partition_packed_batch_contiguous(batch, cp_size, pg_collection.cp.rank())
+        # DSV4_ZZ=1 (development MCore): the model config carries cp_partition_mode='headtail'
+        # while attention_cp_layout stays 'contiguous'.
+        headtail = getattr(model_cfg, "cp_partition_mode", None) == "headtail"
+        if headtail and not _DEV_MCORE_PACKED_CP:
+            raise ValueError("Head/tail CP needs an MCore whose PackedSeqParams carries cp_partition_mode.")
+        if headtail:
+            batch = _partition_packed_batch_headtail(batch, cp_size, pg_collection.cp.rank())
+        else:
+            batch = _partition_packed_batch_contiguous(batch, cp_size, pg_collection.cp.rank())
         if _DEV_MCORE_PACKED_CP:
             # Development MCore reads the CP layout from PackedSeqParams.
-            batch["cp_partition_mode"] = "contiguous"
+            batch["cp_partition_mode"] = "headtail" if headtail else "contiguous"
     elif not has_packed:
         batch = get_batch_on_this_cp_rank(batch, dynamic_cp=False, cp_group=pg_collection.cp)
 

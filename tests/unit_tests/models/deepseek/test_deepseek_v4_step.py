@@ -21,7 +21,10 @@ import pytest
 import torch
 
 import megatron.bridge.models.deepseek.deepseek_v4_step as dsv4_step
-from megatron.bridge.models.deepseek.deepseek_v4_step import _partition_packed_batch_contiguous
+from megatron.bridge.models.deepseek.deepseek_v4_step import (
+    _partition_packed_batch_contiguous,
+    _partition_packed_batch_headtail,
+)
 
 
 pytestmark = pytest.mark.unit
@@ -223,6 +226,65 @@ def test_native_layout_dispatch_preserves_packed_boundaries(monkeypatch, cp_size
     assert result[5]["pad_between_seqs"] is False
     assert "cp_partition_mode" not in result[5]
     assert loader.call_args.kwargs["include_full_batch_fields"] == (stage == "middle")
+
+
+@pytest.mark.parametrize("cp_size", [2, 4])
+def test_headtail_slicer_takes_chunks_r_and_mirror(cp_size):
+    """DSV4_ZZ: rank r owns chunks r and 2*cp_size-1-r; metadata stays global."""
+    total = 4 * cp_size * 2
+    tokens = torch.arange(total).view(1, total)
+    cu = torch.tensor([[0, 5, total]], dtype=torch.int32)
+    chunk = total // (2 * cp_size)
+    for rank in range(cp_size):
+        batch = {"tokens": tokens, "labels": tokens + 1, "loss_mask": torch.ones(1, total), "cu_seqlens_q": cu}
+        result = _partition_packed_batch_headtail(dict(batch), cp_size, rank)
+        tail = 2 * cp_size - 1 - rank
+        expected = torch.cat(
+            (tokens[:, rank * chunk : (rank + 1) * chunk], tokens[:, tail * chunk : (tail + 1) * chunk]), dim=1
+        )
+        assert torch.equal(result["tokens"], expected)
+        assert torch.equal(result["labels"], expected + 1)
+        assert result["cu_seqlens_q"] is cu
+    with pytest.raises(RuntimeError, match="2 \\* cp_size"):
+        _partition_packed_batch_headtail({"tokens": torch.arange(6).view(1, 6)}, 2, 0)
+
+
+def test_native_dispatch_selects_headtail_from_config(monkeypatch):
+    """cp_partition_mode='headtail' on the model config selects the head/tail slicer."""
+    cp_size, cp_rank = 2, 1
+    tokens = torch.arange(16).view(1, 16)
+    cu = torch.tensor([[0, 16]], dtype=torch.int32)
+    batch = {
+        "tokens": tokens,
+        "labels": tokens + 1,
+        "loss_mask": torch.ones_like(tokens),
+        "position_ids": tokens,
+        "cu_seqlens_q": cu,
+        "cu_seqlens_kv": cu,
+        "cu_seqlens_q_padded": cu,
+        "cu_seqlens_kv_padded": cu,
+        "max_seqlen_q": 16,
+        "max_seqlen_kv": 16,
+    }
+    cfg = SimpleNamespace(
+        model=SimpleNamespace(
+            attention_cp_layout="contiguous",
+            linear_cp_layout="contiguous",
+            cp_partition_mode="headtail",
+            virtual_pipeline_model_parallel_size=None,
+        ),
+        dataset=SimpleNamespace(skip_getting_attention_mask_from_dataset=True),
+    )
+    cp_group = SimpleNamespace(size=lambda: cp_size, rank=lambda: cp_rank)
+    monkeypatch.setattr(dsv4_step, "_DEV_MCORE_PACKED_CP", True)
+    monkeypatch.setattr(dsv4_step, "get_batch_from_iterator", Mock(return_value=batch))
+    monkeypatch.setattr(dsv4_step, "is_pp_first_stage", lambda group: True)
+    monkeypatch.setattr(dsv4_step, "is_pp_last_stage", lambda group: True)
+    result = dsv4_step.get_batch(iter(()), cfg, pg_collection=SimpleNamespace(cp=cp_group, pp=object()))
+    expected = torch.cat((tokens[:, 4:8], tokens[:, 8:12]), dim=1)
+    assert torch.equal(result[0], expected)
+    assert result[5]["cp_partition_mode"] == "headtail"
+    assert result[5]["cu_seqlens_q"] is cu
 
 
 @pytest.mark.parametrize("layout_field", ["attention_cp_layout", "linear_cp_layout"])
