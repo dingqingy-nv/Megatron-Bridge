@@ -135,7 +135,13 @@ def _set_cuda_graph_overrides(
         validate_cuda_graph_configuration(recipe.model, config_name="model")
         return recipe
 
-    if cuda_graph_scope is not None:
+    if recipe.model.cuda_graph_impl == "chunk_wise":
+        # Whole-block graphs (Megatron-LM PR #5258): no per-layer modules. A Hydra override cannot clear the
+        # recipe's module list (its enum entries are restored after the OmegaConf pass), so clear it here.
+        if cuda_graph_scope:
+            raise ValueError("cuda_graph_impl=chunk_wise captures whole decoder blocks; omit cuda_graph_scope.")
+        set_cuda_graph_modules(recipe.model, [])
+    elif cuda_graph_scope is not None:
         if "full_iteration" in cuda_graph_scope:
             if cuda_graph_scope != ["full_iteration"]:
                 raise ValueError("full_iteration CUDA graph scope cannot be combined with other scopes.")
