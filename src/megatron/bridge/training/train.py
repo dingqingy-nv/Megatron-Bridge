@@ -284,7 +284,8 @@ def train(
 
     # Capture CUDA Graphs.
     cuda_graph_helper = None
-    if model_config.cuda_graph_impl == "transformer_engine":
+    # chunk_wise (Megatron-LM PR #5258): TE graphs of whole decoder blocks, driven by the same helper.
+    if model_config.cuda_graph_impl in ("transformer_engine", "chunk_wise"):
         _te_cg_kwargs: dict[str, Any] = dict(
             model=model,
             config=model_config,
@@ -459,7 +460,7 @@ def train(
 
         # Capture CUDA Graphs after warmup.
         if (
-            model_config.cuda_graph_impl == "transformer_engine"
+            model_config.cuda_graph_impl in ("transformer_engine", "chunk_wise")
             and cuda_graph_helper is not None
             and not cuda_graph_helper.graphs_created()
             and global_state.train_state.step - start_iteration == model_config.cuda_graph_warmup_steps
@@ -597,7 +598,7 @@ def train(
                     pre_hook_enabled = True
                     # Set the manual hooks here since it's not set right after the capturing.
                     if (
-                        model_config.cuda_graph_impl == "transformer_engine"
+                        model_config.cuda_graph_impl in ("transformer_engine", "chunk_wise")
                         and model_config.cuda_graph_warmup_steps == 0
                     ):
                         assert cuda_graph_helper.graphs_created(), "CUDA Graphs should have been created."

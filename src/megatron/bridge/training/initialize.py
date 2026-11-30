@@ -739,7 +739,7 @@ def _initialize_distributed(
                 torch.cuda.set_device(get_local_rank_preinit())
 
         # Set to non-default stream for cudagraph capturing.
-        if model_config.cuda_graph_impl == "transformer_engine":
+        if model_config.cuda_graph_impl in ("transformer_engine", "chunk_wise"):
             torch.cuda.set_stream(torch.cuda.Stream())
 
         # Ensure MASTER_ADDR and MASTER_PORT are set for distributed initialization
