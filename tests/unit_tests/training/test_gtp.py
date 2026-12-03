@@ -231,6 +231,38 @@ def test_configure_gtp_remat_registers_dense_user_buffer(mock_resolve_group, mon
         mock_register.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    ("dense_ub", "expert_ub"),
+    [(["ag"], None), (None, ["ag"]), (["ag"], ["ag", "rs"])],
+)
+@patch("megatron.core.process_groups_config.resolve_gtp_remat_group")
+def test_configure_gtp_remat_registers_model_config_user_buffers(mock_resolve_group, monkeypatch, dense_ub, expert_ub):
+    mock_register = MagicMock()
+    monkeypatch.setattr(
+        tensor_parallel,
+        "gtp_api",
+        SimpleNamespace(
+            HAVE_GTP=True,
+            configure_gtp_remat_from_recipe=MagicMock(),
+            register_gtp_symm_pool=mock_register,
+        ),
+        raising=False,
+    )
+    mock_resolve_group.side_effect = lambda pg, is_expert: "expert" if is_expert else "dense"
+    config = _gtp_config(expert_size=2)
+    config.gtp_remat_nccl_ub = dense_ub
+    config.gtp_expert_remat_nccl_ub = expert_ub
+
+    configure_gtp_remat(config, pg_collection=SimpleNamespace())
+
+    expected = []
+    if dense_ub:
+        expected.append((("dense",), {"collectives": tuple(dense_ub)}))
+    if expert_ub:
+        expected.append((("expert",), {"collectives": tuple(expert_ub)}))
+    assert [(c.args, c.kwargs) for c in mock_register.call_args_list] == expected
+
+
 def test_configure_gtp_remat_user_buffer_requires_process_groups(monkeypatch):
     mock_register = MagicMock()
     monkeypatch.setattr(

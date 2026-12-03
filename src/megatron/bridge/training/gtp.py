@@ -104,8 +104,10 @@ def configure_gtp_remat(
         model_config: Model provider or builder config containing the GTP sizes.
         reduce_scatter_with_fp32_accumulation: Accumulate GTP reduce-scatter
             results locally in FP32.
-        nccl_ub: Register an NCCL symmetric-memory pool for the dense GTP group.
-        pg_collection: Initialized process groups, required when nccl_ub is enabled.
+        nccl_ub: Register an NCCL symmetric-memory pool for the dense GTP group (all-gather and
+            reduce-scatter). The model config's ``gtp_remat_nccl_ub`` and
+            ``gtp_expert_remat_nccl_ub`` lists additionally pick the collectives per group.
+        pg_collection: Initialized process groups, required when any pool is registered.
 
     Raises:
         RuntimeError: GTP is active but the required Transformer Engine support is missing.
@@ -130,12 +132,27 @@ def configure_gtp_remat(
         calculate_per_token_loss=transformer_config.calculate_per_token_loss,
         reduce_scatter_with_fp32_accumulation=reduce_scatter_with_fp32_accumulation,
     )
-    if nccl_ub:
-        if pg_collection is None:
-            raise ValueError("gtp_remat_nccl_ub requires an initialized process-group collection.")
-        from megatron.core.process_groups_config import resolve_gtp_remat_group
+    # Symmetric-memory pools: the Bridge flag registers the dense group for both collectives;
+    # MCore's model-config lists (gtp_remat_nccl_ub / gtp_expert_remat_nccl_ub, subsets of
+    # {"ag", "rs"}) choose the collectives per group, as MCore's own trainer does.
+    dense_ub = getattr(transformer_config, "gtp_remat_nccl_ub", None)
+    expert_ub = getattr(transformer_config, "gtp_expert_remat_nccl_ub", None)
+    if not (nccl_ub or dense_ub or expert_ub):
+        return
+    if pg_collection is None:
+        raise ValueError("gtp_remat_nccl_ub requires an initialized process-group collection.")
+    from megatron.core.process_groups_config import resolve_gtp_remat_group
 
+    if nccl_ub:
         gtp_api.register_gtp_symm_pool(resolve_gtp_remat_group(pg_collection, is_expert=False))
+    if dense_ub:
+        gtp_api.register_gtp_symm_pool(
+            resolve_gtp_remat_group(pg_collection, is_expert=False), collectives=tuple(dense_ub)
+        )
+    if expert_ub:
+        gtp_api.register_gtp_symm_pool(
+            resolve_gtp_remat_group(pg_collection, is_expert=True), collectives=tuple(expert_ub)
+        )
 
 
 def classify_gtp_remat_chains(model: list[torch.nn.Module], model_config: Any) -> None:
